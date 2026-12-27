@@ -45,7 +45,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           MODE: ${{ inputs.mode || 'sync' }}
         run: |
-          published=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name' 2>/dev/null || true)
+          published=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq '.tagName' 2>/dev/null || true)
           upstream=''
           if [[ "$MODE" != current && "$MODE" != republish ]]; then
             upstream=$(gh api repos/can1357/oh-my-pi/releases/latest --jq '.tag_name')
@@ -172,7 +172,7 @@ jobs:
             gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/tags/$RELEASE_TAG" || true
           else
             gh auth setup-git
-            latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name' 2>/dev/null || true)
+            latest=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq '.tagName' 2>/dev/null || true)
             node .github/scripts/omp-stable.cjs push "$latest"
           fi
       - name: Write release notes
