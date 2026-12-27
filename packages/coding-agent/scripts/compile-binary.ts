@@ -72,6 +72,7 @@ export async function compileCodingAgent(options: CodingAgentCompileOptions): Pr
 			},
 			define: {
 				"process.env.PI_COMPILED": JSON.stringify("true"),
+				"process.env.OMP_FORK_RELEASES": JSON.stringify(Bun.env.OMP_FORK_RELEASES ?? ""),
 				"process.env.PI_DOCS_EMBED": JSON.stringify((await buildDocsIndexPayload()).payload),
 			},
 			// Precompiled bytecode skips parsing the ~20 MB bundle at boot:

@@ -256,12 +256,123 @@ function mapFetchError(err: unknown, timeoutMessage: string): unknown {
 	return err;
 }
 
+const GITHUB_API = "https://api.github.com";
+const FORK_RELEASE_REPO = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+const FORK_RELEASE_TAG = /^omp-v(\d+\.\d+\.\d+)$/;
+
+/**
+ * Repository (`owner/name`) whose GitHub Releases carry compiled fork builds.
+ * The fork's build workflow bakes `OMP_FORK_RELEASES` into the binary; source
+ * checkouts and upstream builds leave it unset and keep using the build service.
+ */
+export function forkReleasesRepo(): string | undefined {
+	const repo = (process.env.OMP_FORK_RELEASES ?? "").trim();
+	return FORK_RELEASE_REPO.test(repo) ? repo : undefined;
+}
+
+/** SHA-256 listed for `fileName` in a `sha256sum`-style SHA256SUMS.txt, or undefined. */
+function sha256FromSums(sums: string, fileName: string): string | undefined {
+	for (const line of sums.split(/\r?\n/)) {
+		const match = /^([0-9a-f]{64}) [ *](.+)$/.exec(line);
+		if (match?.[2] === fileName) return match[1];
+	}
+	return undefined;
+}
+
+/**
+ * Ask the fork's GitHub Releases for `OMP_BUILD` on this host. Answers mirror
+ * the build service's {@link BuildAnswer} without delta patches; the release's
+ * SHA256SUMS.txt pins the asset bytes. Fork builds never fall back to the
+ * upstream build service, which would replace them with an unforked binary.
+ */
+async function fetchForkReleaseBuild(
+	selector: BuildSelector,
+	options: { host: BuildHost; repo: string; timeoutMs: number; fetchImpl?: Fetch },
+): Promise<BuildAnswer> {
+	const { host, repo, timeoutMs } = options;
+	const fetchImpl = options.fetchImpl ?? fetch;
+	if ("channel" in selector && selector.channel === "canary") {
+		throw new Error("Fork builds publish only the stable channel");
+	}
+	const base = `${GITHUB_API}/repos/${repo}/releases`;
+	const url = "channel" in selector ? `${base}/latest` : `${base}/tags/omp-v${encodeURIComponent(selector.version)}`;
+	const what = `fork release${"version" in selector ? ` omp-v${selector.version}` : ""}`;
+
+	let release: unknown;
+	try {
+		const response = await fetchImpl(url, {
+			headers: {
+				Accept: "application/vnd.github+json",
+				"User-Agent": `${APP_NAME}/${VERSION}`,
+				"X-GitHub-Api-Version": "2022-11-28",
+			},
+			signal: withTimeoutSignal(timeoutMs),
+		});
+		if (response.status === 404) throw new Error(`No ${what} is published on ${repo} yet`);
+		if (!response.ok) throw new Error(`GitHub answered ${response.status} ${response.statusText} for the ${what}`);
+		release = await response.json();
+	} catch (err) {
+		throw mapFetchError(err, `Timed out asking GitHub for the ${what} after ${Math.round(timeoutMs / 1000)}s`);
+	}
+
+	if (!isRecord(release)) throw new Error(`GitHub returned an unreadable ${what}`);
+	const tag = release.tag_name;
+	const version = typeof tag === "string" ? FORK_RELEASE_TAG.exec(tag)?.[1] : undefined;
+	if (!version) throw new Error(`Fork release tag ${String(tag)} is not omp-v<version>`);
+	if ("version" in selector && version !== selector.version) {
+		throw new Error(`Fork release ${String(tag)} is version ${version}, not the requested ${selector.version}`);
+	}
+	if (release.draft === true || release.prerelease === true) {
+		throw new Error(`Fork release ${String(tag)} is not a published stable release`);
+	}
+
+	const assets = Array.isArray(release.assets) ? release.assets.filter(isRecord) : [];
+	const fileName = OMP_BUILD.fileName(host, version);
+	const asset = assets.find(entry => entry.name === fileName);
+	if (!asset) throw new Error(`Fork release ${String(tag)} has no ${fileName} asset`);
+	const download = asset.browser_download_url;
+	const sumsAsset = assets.find(entry => entry.name === "SHA256SUMS.txt");
+	const sumsUrl = sumsAsset?.browser_download_url;
+	if (typeof sumsUrl !== "string" || URL.parse(sumsUrl)?.protocol !== "https:") {
+		throw new Error(`Fork release ${String(tag)} has no SHA256SUMS.txt asset`);
+	}
+
+	let sums: Uint8Array;
+	try {
+		sums = await fetchSmallFile(sumsUrl, 64 * 1024, fetchImpl, timeoutMs);
+	} catch (err) {
+		throw mapFetchError(
+			err,
+			`Timed out fetching SHA256SUMS.txt of ${String(tag)} after ${Math.round(timeoutMs / 1000)}s`,
+		);
+	}
+	const sha256 = sha256FromSums(new TextDecoder().decode(sums), fileName);
+	if (!sha256) throw new Error(`SHA256SUMS.txt of ${String(tag)} lists no ${fileName}`);
+
+	try {
+		return parseBuildAnswer(
+			{
+				build: { version, channel: "stable" },
+				file: { name: fileName, size: asset.size, sha256 },
+				download,
+			},
+			OMP_BUILD,
+			host,
+		);
+	} catch (err) {
+		throw new Error(`Invalid ${what} from GitHub: ${err instanceof Error ? err.message : err}`);
+	}
+}
+
 /** Ask the build service for a build of this host's target ({@link BuildSelector}). */
 export async function fetchBuild(selector: BuildSelector, options: FetchBuildOptions = {}): Promise<BuildAnswer> {
 	const product = options.product ?? OMP_BUILD;
 	const host = options.host ?? (await currentBuildHost());
 	const origin = buildServiceUrl();
 	const timeoutMs = options.timeoutMs ?? BUILD_CHECK_TIMEOUT_MS;
+	const forkRepo = product === OMP_BUILD ? forkReleasesRepo() : undefined;
+	if (forkRepo)
+		return fetchForkReleaseBuild(selector, { host, repo: forkRepo, timeoutMs, fetchImpl: options.fetchImpl });
 	const channel = "channel" in selector ? selector.channel : undefined;
 	const route =
 		"channel" in selector
