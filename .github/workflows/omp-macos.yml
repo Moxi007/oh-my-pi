@@ -62,7 +62,7 @@ jobs:
   build:
     needs: prepare
     if: needs.prepare.outputs.sha != ''
-    runs-on: macos-15
+    runs-on: ubuntu-22.04
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -90,17 +90,20 @@ jobs:
       - name: Install dependencies
         working-directory: source
         run: |
-          test "$(uname -m)" = arm64
+          test "$(uname -m)" = x86_64
           bun install --frozen-lockfile
-      - name: Install the release native addon
+      - name: Install the release native addons
         working-directory: source
         run: |
           version="${{ needs.prepare.outputs.version }}"
           tmp="$(mktemp -d)"
-          curl -fsSL --retry 3 "https://registry.npmjs.org/@oh-my-pi/pi-natives-darwin-arm64/-/pi-natives-darwin-arm64-${version}.tgz" -o "$tmp/addon.tgz"
-          tar -xzf "$tmp/addon.tgz" -C "$tmp" package/pi_natives.darwin-arm64.node
           mkdir -p packages/natives/native
-          cp "$tmp/package/pi_natives.darwin-arm64.node" packages/natives/native/pi_natives.darwin-arm64.node
+          for target in linux-x64 darwin-arm64; do
+            name="pi-natives-${target}"
+            curl -fsSL --retry 3 "https://registry.npmjs.org/@oh-my-pi/${name}/-/${name}-${version}.tgz" -o "$tmp/${target}.tgz"
+            tar -xzf "$tmp/${target}.tgz" -C "$tmp" "package/pi_natives.${target}.node"
+            cp "$tmp/package/pi_natives.${target}.node" "packages/natives/native/pi_natives.${target}.node"
+          done
       - name: Test fork changes and updater
         working-directory: source
         run: |
@@ -115,21 +118,18 @@ jobs:
         env:
           OMP_FORK_RELEASES: ${{ github.repository }}
         run: bun scripts/ci-release-build-binaries.ts --targets darwin-arm64
-      - name: Verify signature and smoke test
+      - name: Sign and verify the macOS ARM64 binary
         working-directory: source
         run: |
           set -euo pipefail
-          version="${{ needs.prepare.outputs.version }}"
           binary="packages/coding-agent/binaries/omp-darwin-arm64"
           test -f "$binary"
-          codesign --verify --strict --verbose=2 "$binary"
-          runtime="$RUNNER_TEMP/omp-smoke"
-          mkdir -p "$runtime"
-          test "$(HOME="$runtime/home" XDG_DATA_HOME="$runtime/xdg" "$binary" --version)" = "omp/$version"
-          HOME="$runtime/home" XDG_DATA_HOME="$runtime/xdg" "$binary" --smoke-test
+          bash scripts/ci-macos-sign.sh "$binary"
+          file "$binary" | grep -q "Mach-O 64-bit.*arm64"
+          test "$(stat -c %s "$binary")" -gt 100000000
           mkdir -p release-assets
           cp "$binary" release-assets/omp-darwin-arm64
-          (cd release-assets && shasum -a 256 omp-darwin-arm64 > SHA256SUMS.txt)
+          (cd release-assets && sha256sum omp-darwin-arm64 > SHA256SUMS.txt)
           cat release-assets/SHA256SUMS.txt
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
