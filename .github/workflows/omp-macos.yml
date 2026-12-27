@@ -1,0 +1,204 @@
+name: Oh My Pi Fork macOS ARM64
+
+on:
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Sync upstream stable, check without writing, build current stable, or republish stable"
+        type: choice
+        options: [sync, check, current, republish]
+        default: sync
+
+permissions:
+  contents: read
+
+concurrency:
+  group: oh-my-pi-fork-macos-release
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    if: github.repository_id == '1512793661' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/stable')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      branch: ${{ steps.sync.outputs.branch }}
+      base: ${{ steps.sync.outputs.base }}
+      upstream: ${{ steps.sync.outputs.upstream }}
+      sha: ${{ steps.sync.outputs.sha }}
+      version: ${{ steps.sync.outputs.version }}
+      tag: ${{ steps.sync.outputs.tag }}
+      published: ${{ steps.sync.outputs.published }}
+      overwrite: ${{ steps.sync.outputs.overwrite }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - name: Test the sync script
+        run: node --test .github/scripts/omp-stable.test.cjs
+      - name: Check the official stable release and merge locally
+        id: sync
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MODE: ${{ inputs.mode || 'sync' }}
+        run: |
+          published=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name' 2>/dev/null || true)
+          upstream=''
+          if [[ "$MODE" != current && "$MODE" != republish ]]; then
+            upstream=$(gh api repos/can1357/oh-my-pi/releases/latest --jq '.tag_name')
+          fi
+          node .github/scripts/omp-stable.cjs prepare "$published" "$upstream"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.sync.outputs.sha != steps.sync.outputs.base
+        with:
+          name: omp-candidate
+          path: ${{ runner.temp }}/candidate.bundle
+          if-no-files-found: error
+          retention-days: 2
+
+  build:
+    needs: prepare
+    if: needs.prepare.outputs.sha != ''
+    runs-on: macos-26
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - &download-candidate
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.prepare.outputs.sha != needs.prepare.outputs.base
+        with:
+          name: omp-candidate
+          path: ${{ runner.temp }}
+      - &restore-candidate
+        name: Restore the exact release commit
+        env:
+          BRANCH: ${{ needs.prepare.outputs.branch }}
+          BASE: ${{ needs.prepare.outputs.base }}
+          UPSTREAM: ${{ needs.prepare.outputs.upstream }}
+          SHA: ${{ needs.prepare.outputs.sha }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: node .github/scripts/omp-stable.cjs restore
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: source/.bun-version
+      - name: Install dependencies
+        working-directory: source
+        run: |
+          test "$(uname -m)" = arm64
+          bun install --frozen-lockfile
+      - name: Install the release native addon
+        working-directory: source
+        run: |
+          version="${{ needs.prepare.outputs.version }}"
+          tmp="$(mktemp -d)"
+          curl -fsSL --retry 3 "https://registry.npmjs.org/@oh-my-pi/pi-natives-darwin-arm64/-/pi-natives-darwin-arm64-${version}.tgz" -o "$tmp/addon.tgz"
+          tar -xzf "$tmp/addon.tgz" -C "$tmp" package/pi_natives.darwin-arm64.node
+          mkdir -p packages/natives/native
+          cp "$tmp/package/pi_natives.darwin-arm64.node" packages/natives/native/pi_natives.darwin-arm64.node
+      - name: Test fork changes and updater
+        working-directory: source
+        run: |
+          bun test \
+            packages/coding-agent/test/rpc-predict-prompt.test.ts \
+            packages/coding-agent/test/cli/build-service.test.ts \
+            packages/coding-agent/test/cli/fork-release.test.ts \
+            packages/coding-agent/test/cli/update-cli.test.ts \
+            packages/coding-agent/test/cli/auto-update.test.ts
+      - name: Build the macOS ARM64 binary
+        working-directory: source
+        env:
+          OMP_FORK_RELEASES: ${{ github.repository }}
+        run: bun scripts/ci-release-build-binaries.ts --targets darwin-arm64
+      - name: Verify signature and smoke test
+        working-directory: source
+        run: |
+          set -euo pipefail
+          version="${{ needs.prepare.outputs.version }}"
+          binary="packages/coding-agent/binaries/omp-darwin-arm64"
+          test -f "$binary"
+          codesign --verify --strict --verbose=2 "$binary"
+          runtime="$RUNNER_TEMP/omp-smoke"
+          mkdir -p "$runtime"
+          test "$(HOME="$runtime/home" XDG_DATA_HOME="$runtime/xdg" "$binary" --version)" = "omp/$version"
+          HOME="$runtime/home" XDG_DATA_HOME="$runtime/xdg" "$binary" --smoke-test
+          mkdir -p release-assets
+          cp "$binary" release-assets/omp-darwin-arm64
+          (cd release-assets && shasum -a 256 omp-darwin-arm64 > SHA256SUMS.txt)
+          cat release-assets/SHA256SUMS.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: oh-my-pi-fork-macos-arm64
+          path: source/release-assets/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+  publish:
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - *download-candidate
+      - *restore-candidate
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: oh-my-pi-fork-macos-arm64
+          path: release-assets
+      - name: Verify release files and advance stable
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ needs.prepare.outputs.branch }}
+          BASE: ${{ needs.prepare.outputs.base }}
+          SHA: ${{ needs.prepare.outputs.sha }}
+          PUBLISHED: ${{ needs.prepare.outputs.published }}
+          OVERWRITE: ${{ needs.prepare.outputs.overwrite }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          (cd release-assets && sha256sum --check SHA256SUMS.txt)
+          if [[ "${OVERWRITE:-false}" == "true" ]]; then
+            gh release delete "$RELEASE_TAG" --yes || true
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/tags/$RELEASE_TAG" || true
+          else
+            gh auth setup-git
+            latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name' 2>/dev/null || true)
+            node .github/scripts/omp-stable.cjs push "$latest"
+          fi
+      - name: Write release notes
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          RELEASE_REF: ${{ needs.prepare.outputs.sha }}
+        run: |
+          cat > release-notes.md <<EOF
+          Oh My Pi fork macOS ARM64 build ${RELEASE_VERSION} from \`${RELEASE_REF}\`.
+
+          - Built from the fork \`stable\` branch (official stable plus fork changes).
+          - Ad-hoc signed with the OMP macOS entitlements.
+          - Installed fork binaries update through \`omp update\` from these releases.
+          EOF
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          RELEASE_REF: ${{ needs.prepare.outputs.sha }}
+        run: |
+          gh release create "$RELEASE_TAG" \
+            release-assets/omp-darwin-arm64 \
+            release-assets/SHA256SUMS.txt \
+            --target "$RELEASE_REF" \
+            --title "Oh My Pi (fork) ${RELEASE_VERSION}" \
+            --notes-file release-notes.md \
+            --latest
